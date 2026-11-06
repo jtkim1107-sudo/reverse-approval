@@ -159,5 +159,34 @@ console.log("\n=== G. loadErpBase 가 불완전한 매출로 계산하지 않는
   check(/throw new Error\(`매출 자료가 불완전해/.test(guard?.[0] || ""), true, "숫자를 내지 않고 화면을 막음(throw)");
 }
 
+console.log("\n=== H. loadErpBase 의 막는 구문을 실제로 실행 — 불완전하면 던지고 재고를 비움 ===");
+{
+  const gm = src.match(/\n  erpSalesCheck = saleRes\.error[\s\S]*?\n  \}\n/);
+  if (!gm) { console.log("  FAIL 막는 구문을 뽑지 못함"); failures++; }
+  else {
+    // 구문 안에서 쓰는 전역만 var 로 깔아 주고 그대로 실행한다(복사본 아님)
+    const runGuard = new Function("saleRes", `
+      var erpSalesCheck = "지난 값", erpStock = { p1: { stock: 999 } };
+      var erpFreight = { bySale: new Map(), records: ["지난 기록"], history: [], costs: [], error: null };
+      var console = { error() {} };
+      var thrown = null;
+      try { ${gm[0]} } catch (e) { thrown = String(e.message || e); }
+      return { thrown, erpSalesCheck, stockKeys: Object.keys(erpStock).length,
+               freightRecords: erpFreight.records.length, freightError: erpFreight.error };
+    `);
+    const bad = runGuard({ error: { message: "매출 3,646행 중 1,000행만 읽혔어요" }, data: null });
+    check(bad.thrown, "매출 자료가 불완전해 숫자를 계산하지 않았어요 - 매출 3,646행 중 1,000행만 읽혔어요", "불완전하면 던져서 화면을 막음");
+    check(bad.stockKeys, 0, "지난번 재고를 비움(확정값처럼 쓰이지 않게)");
+    check(bad.freightRecords, 0, "지난번 운임 배분도 비움");
+    check(bad.freightError, "매출 3,646행 중 1,000행만 읽혔어요", "운임 쪽에도 이유를 남김");
+    check(bad.erpSalesCheck, "매출 3,646행 중 1,000행만 읽혔어요", "erpSalesCheck 에 이유가 남음");
+
+    const ok = runGuard({ error: null, data: [] });
+    check(ok.thrown, null, "정상이면 던지지 않음");
+    check(ok.erpSalesCheck, null, "정상이면 erpSalesCheck 는 null (지난 값이 남지 않음)");
+    check(ok.stockKeys, 1, "정상이면 재고를 건드리지 않음");
+  }
+}
+
 console.log(`\n=== 결과: ${failures === 0 ? "전체 통과" : failures + "건 실패"} ===`);
 process.exit(failures === 0 ? 0 : 1);
