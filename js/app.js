@@ -2868,12 +2868,77 @@ function isCoupangPoolSale(x) {
   return reg ? reg.ship_type === "풀필먼트" : ch.includes("쿠팡");
 }
 
+// 2026-11-06 [대표 지시: "매출 1,000행 제한부터 수정"] *** 매출은 끝까지 나눠 읽어요. ***
+// 실측(2026-11-06 기준시각): sales 3,646행인데 PostgREST 기본 상한 때문에 1,000행만 와서
+// 2026-10-21 이전 판매가 통째로 빠져 있었어요(안 온 2,646행 = 10-21보다 엄격히 이전 2,628행
+// + 경계일 10-21의 67행 중 못 받은 18행 - 상한이 하루 중간을 잘라 그 날도 49행만 왔음).
+// 그 결과 원장 재고 합이 3,780개 부풀고(3,942 → 162), 8·9월 공헌이익이 매출 0원 + 광고비만
+// 남아 적자처럼 보였어요. 조용히 잘리고 error 도 안 나서 아무도 알아채지 못했습니다.
+//
+// 쪽 나누기는 *유일키 id 순서로만* 해요. date·created_at 은 같은 값이 겹칠 수 있어 그 정렬로
+// 쪽을 끊으면 경계에서 행이 겹치거나 새 나갑니다(안정 정렬이 아님). 보여줄 순서는 다 읽은 뒤
+// 예전 조회와 같게 다시 맞춰요.
+// 끝까지 못 읽거나 행수가 안 맞으면 *일부만 가지고 계산하지 않아요* - 이유를 담은 error 로
+// 돌려보내 loadErpBase 가 숫자를 내지 않고 막습니다
+// (이 코드베이스가 이미 쓰는 WING_PROMOTE_HISTORY_QUERY_CAP 과 같은 "모르면 막는다" 원칙).
+const ERP_SALES_PAGE_SIZE = 500;
+const ERP_SALES_MAX_PAGES = 400;          // 200,000행까지 - 끝없이 도는 것을 막고, 넘으면 실패로 처리
+let erpSalesCheck = null;                 // 매출을 끝까지 못 읽었을 때의 이유(정상이면 null)
+
+async function erpSalesRowCount() {
+  const { count, error } = await sb.from("sales").select("id", { count: "exact", head: true });
+  if (error) throw new Error(`매출 행수 확인 실패(${error.message || error})`);
+  // count 가 null 이면 Number(null) 이 0 이라 '0행'으로 통과해 버려요(픽스처 F 에서 잡힌 실제 결함) -
+  // 행수를 모르는 것과 0행인 것은 다릅니다. 모르면 숫자를 내지 않아요.
+  if (count == null) throw new Error("매출 행수를 알 수 없음(행수가 안 옴)");
+  const n = Number(count);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`매출 행수가 이상함(${count})`);
+  return n;
+}
+
+async function loadAllSalesRows() {
+  try {
+    const expected = await erpSalesRowCount();
+    const seen = new Map();
+    let pages = 0;
+    for (let off = 0; ; off += ERP_SALES_PAGE_SIZE) {
+      if (++pages > ERP_SALES_MAX_PAGES)
+        throw new Error(`매출이 ${ERP_SALES_MAX_PAGES}쪽을 넘어 끝까지 읽지 못함`);
+      const { data, error } = await sb.from("sales").select("*")
+        .order("id", { ascending: true }).range(off, off + ERP_SALES_PAGE_SIZE - 1);
+      if (error) throw new Error(`${off + 1}번째 행부터 읽기 실패(${error.message || error})`);
+      if (!Array.isArray(data)) throw new Error(`${off + 1}번째 쪽 응답 형식이 목록이 아님`);
+      for (const r of data) {
+        if (r.id == null) throw new Error("id 없는 매출 행이 있어 중복·누락을 확인할 수 없음");
+        if (seen.has(r.id)) throw new Error(`같은 매출 행(id ${r.id})이 두 쪽에서 겹쳐 왔음`);
+        seen.set(r.id, r);
+      }
+      if (data.length < ERP_SALES_PAGE_SIZE) break;
+    }
+    // 읽는 중에 누가 넣거나 지우면 쪽 경계가 밀려 조용히 건너뛸 수 있어요(id 가 uuid 라 새 행이
+    // 중간에 끼어듭니다) - 그래서 읽기 전후 행수가 둘 다 읽은 수와 같아야 통과시켜요.
+    const after = await erpSalesRowCount();
+    if (seen.size !== expected || after !== expected)
+      throw new Error(`매출 ${expected}행 중 ${seen.size}행만 읽혔어요`
+        + (after !== expected ? ` (다 읽은 뒤 행수는 ${after}행 - 읽는 중에 자료가 바뀐 것 같아요)` : ""));
+    // 예전 조회(date 내림차순 · created_at 내림차순)와 같은 순서로 돌려줘 화면 순서가 바뀌지 않게.
+    // id 는 마지막 비교 기준일 뿐이라 매번 같은 순서가 나와요(정렬이 흔들리지 않음).
+    const rows = [...seen.values()].sort((a, b) =>
+      String(b.date || "").localeCompare(String(a.date || ""))
+      || String(b.created_at || "").localeCompare(String(a.created_at || ""))
+      || String(a.id).localeCompare(String(b.id)));
+    return { data: rows, error: null, meta: { expected, read: rows.length, pages } };
+  } catch (e) {
+    return { data: null, error: { message: String((e && e.message) || e) }, meta: null };
+  }
+}
+
 /* 제품·재고·거래처·채널 공통 로드 */
 async function loadErpBase() {
   const [prodRes, buyRes, saleRes, costRes, chRes, trRes, spRes, frcRes, fraRes, roleRes, cancelViewRes, cancelRes] = await Promise.all([
     sb.from("products").select("*").order("name"),
     sb.from("purchases").select("*").order("date", { ascending: false }).order("created_at", { ascending: false }),
-    sb.from("sales").select("*").order("date", { ascending: false }).order("created_at", { ascending: false }),
+    loadAllSalesRows(),     // 1,000행 상한 없이 끝까지 - 못 읽으면 error 로 돌아와 아래에서 막아요
     sb.from("purchase_costs").select("*").order("date", { ascending: false }).order("created_at", { ascending: false }),
     sb.from("sales_channels").select("*").order("created_at"),
     sb.from("stock_transfers").select("*").order("date", { ascending: false }).order("created_at", { ascending: false }),
@@ -2907,6 +2972,17 @@ async function loadErpBase() {
   erpStockCheck = stockSrcErr.length ? stockSrcErr.join(" · ") : cancelDisabled ? "취소·회수 확인 기능 꺼짐" : null;
   if (stockSrcErr.length) console.warn("[ERP 장부재고] 원천을 읽지 못해 재고 숫자를 표시하지 않아요:", erpStockCheck);
   else if (erpStockDisabled) console.info("[ERP 장부재고] 취소·회수 확인 기능 꺼짐 - 원장 재고는 참고로만 보여 줘요");
+  // 매출을 끝까지 못 읽었으면 *여기서 멈춰요*. 재고·공헌이익·부가세·리포트·팀 목표가 모두 이 매출
+  // 하나에서 나오므로, 일부만으로 계산하면 조용히 틀린 금액이 확정값처럼 화면에 뜹니다.
+  // 라우터가 이 오류를 받아 "화면을 여는 중 문제가 생겼습니다 + 다시 시도"를 보여 줘요(route 의 try/catch).
+  // 지난번에 읽은 재고·운임이 남아 확정값처럼 쓰이지 않도록 함께 비웁니다.
+  erpSalesCheck = saleRes.error ? (saleRes.error.message || String(saleRes.error)) : null;
+  if (erpSalesCheck) {
+    erpStock = {};
+    erpFreight = { bySale: new Map(), records: [], history: [], costs: [], error: erpSalesCheck };
+    console.error("[ERP 매출] 끝까지 읽지 못해 금액·재고를 계산하지 않았어요:", erpSalesCheck);
+    throw new Error(`매출 자료가 불완전해 숫자를 계산하지 않았어요 - ${erpSalesCheck}`);
+  }
   const roles = (roleRes.data || []).filter(r => r.active && r.role === "RESALE_RETURN");
   erpResaleVids = new Set(roles.map(r => String(r.vendor_item_id)));
   const resaleProducts = new Set(roles.map(r => r.product_id));
