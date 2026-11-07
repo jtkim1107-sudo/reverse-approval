@@ -2017,28 +2017,35 @@ async function dashboardHydrate() {
 
   // D+G. 공헌이익 · 광고비 - 공헌이익 화면(viewProfit)과 같은 입력으로 computeCmOfMonth
   settled([baseP, adsP, fixedP]).then(async ([base, ad, fx]) => {
-    if (!base.ok) throw base.e;
     if (!ad.ok) throw ad.e;
     if (!fx.ok) throw fx.e;
     const fixed = fx.v.filter(f => f.active !== false);
-    const cm = computeCmOfMonth(month, base.v.sales, adRowsAll(ad.v), fixed);
+    // 2026-11-07 [대표 승인 "살려두자"] 매출을 끝까지 못 읽었어도 정산자료 기준 공헌이익은 그 매출을
+    // 쓰지 않고 서버가 계산한 값이라 그대로 보여 줘요. 아래 ref 분기(settlement 가 있을 때)는 원장 표
+    // (매출·원가·수수료·공헌이익)를 아예 그리지 않으므로 못 읽은 값이 0원으로 새어나가지 않습니다.
+    // 보여 줄 서버 결과가 없으면(OFF·조회 실패) 예전처럼 섹션을 실패로 둬요 - 빈 표를 만들지 않아요.
+    const ledgerBlocked = base.ok ? null : String((base.e && base.e.message) || base.e);
+    const sales = base.ok ? base.v.sales : [];
+    const cm = computeCmOfMonth(month, sales, adRowsAll(ad.v), fixed);
     const model = ErpDashboard.profitModel(cm, adMonthState(ad.v, month), { month });
     // 대시보드에는 최신 기여액/잠정 공헌이익만 보여 주고, 과거 저장 스냅샷은 공헌이익 상세 화면에 남겨요.
-    const st = await cmSettlementState(month, base.v.sales, adRowsAll(ad.v), fixed);
+    const st = await cmSettlementState(month, sales, adRowsAll(ad.v), fixed);
+    if (ledgerBlocked && (st.mode === "OFF" || st.mode === "ERROR")) throw base.e;
     const latestHtml = st.mode === "PRIMARY" && CmSettlement.dashboardContributionHtml
       ? CmSettlement.dashboardContributionHtml(st.contribution) : "";
     const p = st.contribution && st.contribution.detail && st.contribution.detail.provisional_cm;
     const latestAvailable = st.mode === "PRIMARY" && st.contribution && st.contribution.detail;
     const settlement = st.mode === "OFF" ? null : {
       mode: st.mode,
-      mainHtml: st.mode === "PRIMARY" ? (latestHtml || `<p class="dash-empty">최신 잠정 공헌이익 자료가 아직 없어요. 상세 계산을 확인해 주세요.</p>`)
-        : CmSettlement.dashboardNoticeHtml(st.mode, st.error),
+      mainHtml: (ledgerBlocked ? ledgerBlockedNoticeHtml(ledgerBlocked, { hasSettlement: true, compact: true }) : "")
+        + (st.mode === "PRIMARY" ? (latestHtml || `<p class="dash-empty">최신 잠정 공헌이익 자료가 아직 없어요. 상세 계산을 확인해 주세요.</p>`)
+        : CmSettlement.dashboardNoticeHtml(st.mode, st.error)),
       breakdownHtml: latestAvailable ? CmSettlement.dashboardProvisionalBreakdownHtml(st.contribution) : "",
-      meta: st.mode === "PRIMARY"
+      meta: (ledgerBlocked ? "원장 기반 계산 멈춤 · " : "") + (st.mode === "PRIMARY"
         ? CmSettlement.dashboardMeta(st.cur) + (st.contribution && st.contribution.detail
             ? ` · 기여액 기준 ${st.contribution.detail.latest_data_date}` : "")
-        : st.mode === "ERROR" ? "정산자료 계산 조회 실패" : "정산자료 계산 결과 없음",
-      tone: st.mode === "ERROR" ? "error" : p && p.is_confirmed === false && Number(p.amount) < 0 ? "error" : null,
+        : st.mode === "ERROR" ? "정산자료 계산 조회 실패" : "정산자료 계산 결과 없음"),
+      tone: st.mode === "ERROR" ? "error" : p && p.is_confirmed === false && Number(p.amount) < 0 ? "error" : ledgerBlocked ? "check" : null,
     };
     put("dash-profit", ErpDashboard.profitHtml(model, { fmt, at, settlement }));
   }).catch(e => fail("dash-profit", "공헌이익 · 광고비", e));
@@ -6244,8 +6251,46 @@ async function cmRecoveryState(month, cur) {
   return recovery;
 }
 
+// 월 선택·수동 광고비·고정비 버튼 - 정상 화면과 '원장 차단' 화면이 같은 것을 쓰도록 한 곳에 둬요.
+function profitControlsHtml() {
+  return `${monthPicker()}
+          <button class="btn sm secondary" onclick="openAdModal()">＋ 수동 광고비</button>
+          <button class="btn sm secondary" onclick="openFixedModal()">고정비 설정</button>`;
+}
+
+// 2026-11-07 [대표 승인 "살려두자"] 매출을 끝까지 못 읽었을 때의 알림.
+// *원장에서 계산하는 숫자만* 막혔다는 것과, 정산자료 기준 공헌이익은 그와 무관하게 쓸 수 있다는 것을
+// 분명히 말해 줘요. 못 읽은 것을 0 으로 보여 주지 않아요.
+function ledgerBlockedNoticeHtml(reason, { hasSettlement = false, compact = false } = {}) {
+  const why = `<code style="font-size:12px">${esc(String(reason))}</code>`;
+  if (compact) {
+    return `<p class="dash-empty" role="alert" style="color:var(--amber)">⚠️ <b>원장 기반 계산을 멈췄습니다</b> —
+      매출 자료를 끝까지 읽지 못했어요. 매출·원가·수수료 표는 <b>0 이 아니라 확인하지 못한 상태</b>라 보여 주지 않습니다.
+      아래 정산자료 기준 공헌이익은 이 자료와 무관하게 서버가 계산한 값이에요.<br>${why}</p>`;
+  }
+  return `<div class="card" style="border:2px solid var(--amber)">
+      <div class="card-head"><h2>원장 기반 계산을 멈췄습니다</h2></div>
+      <p role="alert" style="font-size:13.5px;line-height:1.75;margin:8px 0">
+        매출 자료를 끝까지 읽지 못해 <b>원장에서 계산하는 숫자</b>(기존 운영 계산 · 일별 누적 · 상품별 이익)는
+        보여 주지 않습니다. <b>0 이 아니라 확인하지 못한 상태</b>입니다.<br>${why}</p>
+      ${hasSettlement ? `<p style="font-size:13px;color:var(--text-sub);margin:0 0 12px">
+        아래 <b>정산자료 기준 공헌이익</b>은 이 매출 자료를 쓰지 않고 서버가 계산한 값이라 그대로 보시면 됩니다.
+        회수·원가환입 승인 칸은 상품 목록을 믿을 수 없어 이번에는 숨겼어요.</p>`
+      : `<p style="font-size:13px;color:var(--text-sub);margin:0 0 12px">
+        정산자료 기준 계산도 지금은 쓸 수 없어 보여 줄 공헌이익이 없습니다.</p>`}
+      <button class="btn" onclick="route()">다시 시도</button>
+      <button class="btn secondary" onclick="location.hash='#/briefing'">아침 보고서로</button>
+    </div>`;
+}
+
 async function viewProfit() {
-  const { sales } = await loadErpBase();
+  // 2026-11-07 [대표 승인 "살려두자"] 매출을 끝까지 못 읽어도 *정산자료 기준 공헌이익은 그 매출과
+  // 무관하게 서버가 계산한 값*이에요 - cmSettlementState 는 넘겨받은 매출을 쓰지 않고 서버 표만 읽어요.
+  // 예전에는 여기서 그대로 던져 화면 전체가 오류 카드가 되고 멀쩡한 서버 숫자까지 같이 가려졌습니다.
+  // 이제 원장에서 계산하는 숫자만 막고(0 으로 채우지 않음) 서버 카드는 살려 둬요.
+  let sales = null, ledgerBlocked = null;
+  try { ({ sales } = await loadErpBase()); }
+  catch (e) { ledgerBlocked = String((e && e.message) || e); }
   const [adSrc, fixRes] = await Promise.all([
     loadAdSources(),
     sb.from("fixed_costs").select("*").order("created_at"),
@@ -6259,6 +6304,21 @@ async function viewProfit() {
   const fixed = (fixRes.data || []).filter(f => f.active !== false);
   profitAdsCache = adSrc.manualRows;                  // 삭제 버튼은 수동 입력 행에만
   profitFixedCache = fixed;
+
+  // 매출을 못 읽었으면 원장 기반 계산은 아예 하지 않고(숫자를 내지 않음) 서버 정산자료 카드만 보여 줘요.
+  // withRecovery:false - 회수·원가환입 승인 칸은 상품 목록(erpProducts)이 필요하고 그 목록을 믿을 수
+  // 없는 상태라, 승인 화면을 그리지 않아요(승인은 돈이 걸린 쓰기 동작이에요).
+  if (ledgerBlocked) {
+    const cms = await cmSettlementState(erpMonth, [], ads, fixed, { withRecovery: false });
+    const hasSettlement = cms.mode !== "OFF" && cms.mode !== "ERROR";
+    const notice = ledgerBlockedNoticeHtml(ledgerBlocked, { hasSettlement });
+    if (!hasSettlement) return notice;
+    const blockedTail = `
+    ${inboundFreightCardHtml(erpMonth)}
+
+    ${AdCosts.cardHtml(adInfo, [], { autoError: adSrc.autoError })}`;
+    return notice + profitSettlementHtml(cms, { adInfo, adSrc, tail: blockedTail, controls: profitControlsHtml() });
+  }
 
   const m = computeCmOfMonth(erpMonth, sales, ads, fixed);
   const { td, rows, monthAds, adTotal, fixTotal, t, shipCharged, cmNet, cmRate, op, bepRate, dayRows, acc } = m;
@@ -6335,9 +6395,7 @@ async function viewProfit() {
   const REF = cms.mode !== "OFF";
   const cmCol = v => (REF ? "inherit" : v >= 0 ? "var(--green)" : "var(--red)");
   const refTag = REF ? ` <small class="cm-ref-tag">기존 운영 계산(참고)</small>` : "";
-  const controls = `${monthPicker()}
-          <button class="btn sm secondary" onclick="openAdModal()">＋ 수동 광고비</button>
-          <button class="btn sm secondary" onclick="openFixedModal()">고정비 설정</button>`;
+  const controls = profitControlsHtml();
 
   const legacyTop = `
     <div class="card">
@@ -6501,6 +6559,12 @@ async function viewProfit() {
 
     ${AdCosts.cardHtml(adInfo, [], { autoError: adSrc.autoError })}`;
   if (!REF) return legacyTop + legacyRest + tail;
+  return profitSettlementHtml(cms, { adInfo, adSrc, tail, controls });
+}
+
+// 정산자료 기준 공헌이익(서버 계산) 부분만 그린다. 정상 화면과 '원장 차단' 화면이 *같은 코드*를
+// 쓰도록 떼어냈어요 - 한쪽만 고쳐져 서로 달라지는 일을 막습니다. 원장에서 온 값은 하나도 안 씁니다.
+function profitSettlementHtml(cms, { adInfo, adSrc, tail, controls }) {
   // 2026-10-01 저장 스냅샷이 같은 달 최신 계산보다 앞선 중간값이면 '이전 중간 스냅샷' 표시 · 이미 해결된 세이버 VAT 경고 제외(금액 그대로)
   const curView = cms.mode === "PRIMARY" && CmSettlement.snapshotView
     ? CmSettlement.snapshotView(cms.cur, cms.contribution && !cms.contribution.error && cms.contribution.detail, erpMonth) : cms.cur;
