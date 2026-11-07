@@ -11,6 +11,7 @@
 // app.js 소스에서 정의를 그대로 뽑아 검증(복사본 아님). 브라우저·Supabase 없음.
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
+import vm from "vm";
 
 const src = readFileSync(fileURLToPath(new URL("./js/app.js", import.meta.url)), "utf8");
 
@@ -80,7 +81,7 @@ console.log("\n=== E. viewProfit 배선(소스 확인) ===");
   check(iBlock > 0 && iCompute > 0 && iBlock < iCompute, true, "차단 분기가 원장 계산 앞에 있음(막혔으면 계산 자체를 안 함)");
   check(/withRecovery: false/.test(v), true, "차단 시 회수·승인 칸은 그리지 않음(쓰기 동작 보호)");
   check(/profitSettlementHtml\(cms, \{ adInfo, adSrc, tail: blockedTail/.test(v), true, "차단 화면도 같은 서버 카드 렌더러를 씀");
-  check(/if \(!hasSettlement\) return notice;/.test(v), true, "서버 결과가 없으면 알림만(빈 표를 만들지 않음)");
+  check(/if \(cms\.mode === "OFF"\) return notice;/.test(v), true, "정산자료 계산이 꺼져 있으면 알림만(빈 표를 만들지 않음)");
 }
 
 console.log("\n=== F. 서버 카드 렌더러가 한 곳뿐(드리프트 방지) ===");
@@ -100,10 +101,59 @@ console.log("\n=== G. 대시보드 공헌이익 섹션 배선(소스 확인) ===
   const d = dm[0];
   check(/if \(!base\.ok\) throw base\.e;/.test(d), false, "매출 실패만으로 섹션을 바로 죽이지 않음");
   check(/const ledgerBlocked = base\.ok \? null :/.test(d), true, "매출 실패를 이유 문자열로 받음");
-  check(/if \(ledgerBlocked && \(st\.mode === "OFF" \|\| st\.mode === "ERROR"\)\) throw base\.e;/.test(d), true, "보여 줄 서버 결과가 없으면 예전처럼 섹션 실패");
-  check(/ledgerBlockedNoticeHtml\(ledgerBlocked, \{ hasSettlement: true, compact: true \}\)/.test(d), true, "서버 카드 위에 경고 단락을 붙임");
+  check(/if \(ledgerBlocked && st\.mode === "OFF"\) throw base\.e;/.test(d), true, "정산자료 계산이 꺼져 있을 때만 섹션 실패(원장 표가 0원으로 새는 경우)");
+  check(/ledgerBlockedNoticeHtml\(ledgerBlocked, \{ hasSettlement: canShowContrib, compact: true \}\)/.test(d), true, "서버 카드 위에 경고 단락을 붙이고, 금액이 있을 때만 '그대로 쓰라'고 말함");
   check(/tone: .*ledgerBlocked \? "check"/.test(d), true, "섹션 색을 '확인 필요'로");
   check(/"원장 기반 계산 멈춤 · "/.test(d), true, "섹션 meta 에도 상태를 적음");
+}
+
+console.log("\n=== H. 대시보드도 EMPTY(월 확정 전)에서 서버 금액·기준시각을 보여 준다 ===");
+{
+  const dm = src.match(/settled\(\[baseP, adsP, fixedP\]\)[\s\S]*?dash-profit", "공헌이익 · 광고비", e\)\);/);
+  const d = dm ? dm[0] : "";
+  check(/\["PRIMARY", "EMPTY"\]\.includes\(st\.mode\)/.test(d), true, "PRIMARY 뿐 아니라 EMPTY 도 통과시킴");
+  check(/const latestHtml = canShowContrib \?/.test(d), true, "잠정 기여액 카드를 그 조건으로 그림");
+  check(/st\.mode === "PRIMARY" && CmSettlement\.dashboardContributionHtml/.test(d), false, "옛 PRIMARY 전용 게이트가 남아 있지 않음");
+  check(/기여액 기준 \$\{contrib\.detail\.latest_data_date\} · 갱신 \$\{CmSettlement\.kstTime\(contrib\.lastSuccessAt\)\}/.test(d), true, "EMPTY 에서도 기준일·갱신시각을 meta 에 적음");
+  check(/if \(ledgerBlocked && st\.mode === "OFF"\) throw base\.e;/.test(d), true, "섹션 실패는 정산자료 계산이 꺼졌을 때만(원장 표가 0원으로 새는 경우)");
+  check(/const contrib = st\.contribution && !st\.contribution\.error && st\.contribution\.detail \? st\.contribution : null;/.test(d), true, "조회 실패한 기여액은 자료로 쓰지 않음");
+  // #/profit 쪽도 EMPTY 를 '금액 있음'으로 인정해야 안내 문구가 맞다
+  const v = src.match(/async function viewProfit\(\)[\s\S]*?\n}\n/)[0];
+  check(/cms\.mode === "EMPTY" && cms\.contribution && !cms\.contribution\.error && cms\.contribution\.detail/.test(v), true, "#/profit 도 EMPTY+잠정자료를 '금액 있음'으로 봄");
+  check(/if \(cms\.mode === "OFF"\) return notice;/.test(v), true, "꺼져 있으면 알림만 · 조회 실패는 상태를 띄움");
+}
+
+console.log("\n=== I. 그 카드가 실제로 금액·기준일·갱신시각을 담는지 (js/cm_settlement.js 그대로 실행) ===");
+{
+  const ctx = { window: {}, console, Date, Object, Math, String, Number, JSON, Promise, Intl, isNaN, Set };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(readFileSync(fileURLToPath(new URL("./js/cm_settlement.js", import.meta.url)), "utf8"), ctx);
+  const CM = ctx.window.CmSettlement;
+  const contribution = {
+    lastSuccessAt: "2026-11-07T08:06:00+00:00", lastAttemptAt: "2026-11-07T08:06:00+00:00", lastError: null, failures: 0,
+    detail: { month: "2026-11", period_start: "2026-11-01", period_end: "2026-11-06", latest_data_date: "2026-11-06",
+      subtotal_before_monthly: 1473733, run_id: "c5e97542-aa",
+      provisional_cm: { is_confirmed: false, amount: 335438, period_start: "2026-11-01", period_end: "2026-11-06",
+                        subtotal_before_monthly: 1473733, monthly_cost: 1082295, inbound_freight: 56000 },
+      monthly_cost: { available: true, total: 1082295, items: [{ label: "입출고비", amount: -500000 }] },
+      lines: [{ label: "로켓그로스 판매(공급가액)", amount: 6936079 }] },
+  };
+  const html = CM.dashboardContributionHtml(contribution);
+  check(html.length > 200, true, "카드가 실제로 그려짐");
+  check(/335,438/.test(html), true, "서버 잠정 공헌이익 금액이 들어감");
+  check(/2026-11-06/.test(html), true, "최신 자료 기준일이 들어감");
+  check(/11-07 17:06|2026-11-07/.test(html), true, "갱신 시각이 들어감");
+  check(/최신 잠정 공헌이익/.test(html), true, "'잠정'임을 밝힘");
+  check(/확정 전/.test(html), true, "확정 전이라고 적음");
+  // 펼침 내역에는 기간이 들어간다
+  const bd = CM.dashboardProvisionalBreakdownHtml(contribution);
+  check(/2026-11-01/.test(bd) && /2026-11-06/.test(bd), true, "펼침 내역에 기간(시작~끝)이 들어감");
+  check(/335,438/.test(bd), true, "펼침 내역 금액도 같은 값");
+  // 기여액 조회가 실패했으면 금액을 만들지 않는다
+  const bad = CM.dashboardContributionHtml({ error: "조회 실패" });
+  check(/₩|[\d],[\d]{3}/.test(bad), false, "조회 실패 시 금액을 만들어 내지 않음");
+  check(/기여액 조회 실패/.test(bad), true, "실패 상태만 보여 줌");
 }
 
 console.log(`\n=== 결과: ${failures === 0 ? "전체 통과" : failures + "건 실패"} ===`);

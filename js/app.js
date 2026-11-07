@@ -2030,20 +2030,28 @@ async function dashboardHydrate() {
     const model = ErpDashboard.profitModel(cm, adMonthState(ad.v, month), { month });
     // 대시보드에는 최신 기여액/잠정 공헌이익만 보여 주고, 과거 저장 스냅샷은 공헌이익 상세 화면에 남겨요.
     const st = await cmSettlementState(month, sales, adRowsAll(ad.v), fixed);
-    if (ledgerBlocked && (st.mode === "OFF" || st.mode === "ERROR")) throw base.e;
-    const latestHtml = st.mode === "PRIMARY" && CmSettlement.dashboardContributionHtml
-      ? CmSettlement.dashboardContributionHtml(st.contribution) : "";
+    // 정산자료 계산이 꺼져 있으면 ref 분기를 못 타서 원장 표가 0원으로 그려질 수 있어요 - 그때만 섹션을 실패로.
+    if (ledgerBlocked && st.mode === "OFF") throw base.e;
+    // 2026-11-07 [대표 지시: "대시보드도 서버 금액과 기준시각을 표시"] 그 달 확정 결과가 아직 없어도
+    // (mode EMPTY) 최신 잠정 기여액 자료가 있으면 #/profit 과 *같은 자료*로 금액·기준일·갱신시각을
+    // 보여 줘요. 예전에는 PRIMARY 만 통과시켜, 서버에 잠정액이 있는데도 "결과 없음"으로 보였습니다
+    // (2026-10-22 [대표 지시]로 loadContribution 은 이미 EMPTY 에서도 조회하고 있었어요).
+    const contrib = st.contribution && !st.contribution.error && st.contribution.detail ? st.contribution : null;
+    const canShowContrib = ["PRIMARY", "EMPTY"].includes(st.mode) && !!contrib && !!CmSettlement.dashboardContributionHtml;
+    const latestHtml = canShowContrib ? CmSettlement.dashboardContributionHtml(st.contribution) : "";
     const p = st.contribution && st.contribution.detail && st.contribution.detail.provisional_cm;
-    const latestAvailable = st.mode === "PRIMARY" && st.contribution && st.contribution.detail;
+    const latestAvailable = canShowContrib;
     const settlement = st.mode === "OFF" ? null : {
       mode: st.mode,
-      mainHtml: (ledgerBlocked ? ledgerBlockedNoticeHtml(ledgerBlocked, { hasSettlement: true, compact: true }) : "")
-        + (st.mode === "PRIMARY" ? (latestHtml || `<p class="dash-empty">최신 잠정 공헌이익 자료가 아직 없어요. 상세 계산을 확인해 주세요.</p>`)
-        : CmSettlement.dashboardNoticeHtml(st.mode, st.error)),
+      mainHtml: (ledgerBlocked ? ledgerBlockedNoticeHtml(ledgerBlocked, { hasSettlement: canShowContrib, compact: true }) : "")
+        + (latestHtml
+          || (st.mode === "PRIMARY" ? `<p class="dash-empty">최신 잠정 공헌이익 자료가 아직 없어요. 상세 계산을 확인해 주세요.</p>`
+            : CmSettlement.dashboardNoticeHtml(st.mode, st.error))),
       breakdownHtml: latestAvailable ? CmSettlement.dashboardProvisionalBreakdownHtml(st.contribution) : "",
       meta: (ledgerBlocked ? "원장 기반 계산 멈춤 · " : "") + (st.mode === "PRIMARY"
-        ? CmSettlement.dashboardMeta(st.cur) + (st.contribution && st.contribution.detail
-            ? ` · 기여액 기준 ${st.contribution.detail.latest_data_date}` : "")
+        ? CmSettlement.dashboardMeta(st.cur) + (contrib ? ` · 기여액 기준 ${contrib.detail.latest_data_date}` : "")
+        : canShowContrib
+          ? `정산자료 기준 · 월 확정 전 · 기여액 기준 ${contrib.detail.latest_data_date} · 갱신 ${CmSettlement.kstTime(contrib.lastSuccessAt)}`
         : st.mode === "ERROR" ? "정산자료 계산 조회 실패" : "정산자료 계산 결과 없음"),
       tone: st.mode === "ERROR" ? "error" : p && p.is_confirmed === false && Number(p.amount) < 0 ? "error" : ledgerBlocked ? "check" : null,
     };
@@ -6310,9 +6318,12 @@ async function viewProfit() {
   // 없는 상태라, 승인 화면을 그리지 않아요(승인은 돈이 걸린 쓰기 동작이에요).
   if (ledgerBlocked) {
     const cms = await cmSettlementState(erpMonth, [], ads, fixed, { withRecovery: false });
-    const hasSettlement = cms.mode !== "OFF" && cms.mode !== "ERROR";
-    const notice = ledgerBlockedNoticeHtml(ledgerBlocked, { hasSettlement });
-    if (!hasSettlement) return notice;
+    // 금액을 실제로 보여 줄 수 있는 경우 = 확정 결과(PRIMARY) 또는 확정 전이어도 잠정 기여액 자료가 있는 경우(EMPTY).
+    // 자료가 없거나 조회 실패면 금액 대신 '상태만' 보여 줘요(0원을 만들지 않음).
+    const hasServerAmount = cms.mode === "PRIMARY"
+      || !!(cms.mode === "EMPTY" && cms.contribution && !cms.contribution.error && cms.contribution.detail);
+    const notice = ledgerBlockedNoticeHtml(ledgerBlocked, { hasSettlement: hasServerAmount });
+    if (cms.mode === "OFF") return notice;          // 정산자료 계산이 꺼져 있으면 보여 줄 것이 없어요
     const blockedTail = `
     ${inboundFreightCardHtml(erpMonth)}
 
